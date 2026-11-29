@@ -170,9 +170,7 @@ def main() -> None:
         weight_decay=0.01,
         logging_steps=10,
         eval_strategy="epoch" if dev_encoded else "no",
-        save_strategy="epoch",
-        load_best_model_at_end=bool(dev_encoded),
-        metric_for_best_model="eval_loss",
+        save_strategy="no",  # 不保存中间checkpoint(磁盘空间约束)
         fp16=torch.cuda.is_available(),
         report_to="none",
         seed=42,
