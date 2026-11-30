@@ -38,6 +38,9 @@ _TOKENIZER = None
 _ADAPTER = str(BASE / "models/llm/d3_student_v1")
 #: X1约束解码总开关(main的--constrained置True; judge缺省走False)
 _CONSTRAINED = False
+#: 证据预算字符数(须与训练侧--evidence-budget一致, 否则训练/推理分布错位:
+#: v5训练2000, 若eval仍按默认1200截断→关键证据在预算外被截→refute降级NIE)
+_EVIDENCE_BUDGET = 1200
 
 
 def _load():
@@ -130,22 +133,25 @@ JUDGE_TRACE: list[dict] = []
 
 def judge(question: str, answer: str, evidences,
           constrained: bool | None = None,
+          evidence_budget: int | None = None,
           ) -> tuple[str, list[dict], float]:
     """贪心解码judge. 返回(verdict, issues, elapsed).
 
     constrained=True走X1约束解码(algorithms/consistency/
     d3_constrained.constrained_generate); 默认None取全局_CONSTRAINED
     (缺省False=既有无约束路径, 行为与返回值逐位不变).
+    evidence_budget=None取全局_EVIDENCE_BUDGET(须与训练侧一致).
     结构未完成时constrained路径返回空串verdict(显式无效,
     不默认NIE)——由X1评测按parse_fail行单独计量.
     """
     import torch
     use_constrained = _CONSTRAINED if constrained is None else constrained
+    budget = _EVIDENCE_BUDGET if evidence_budget is None else evidence_budget
     model, tokenizer = _load()
     messages = [
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": _user_message(
-            question, answer, evidences)}]
+            question, answer, evidences, evidence_budget=budget)}]
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True,
         enable_thinking=False)
@@ -293,6 +299,9 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--adapter", default="models/llm/d3_student_v1")
+    parser.add_argument("--evidence-budget", type=int, default=1200,
+                        help="证据预算字符数, 须与训练侧一致"
+                             "(v5训练用2000)")
     parser.add_argument("--constrained", action="store_true",
                         help="X1约束解码(algorithms/consistency/"
                              "d3_constrained); 输出改写"
@@ -300,9 +309,10 @@ def main() -> None:
                              "既有论文数字文件不动")
     args = parser.parse_args()
 
-    global _ADAPTER, _CONSTRAINED
+    global _ADAPTER, _CONSTRAINED, _EVIDENCE_BUDGET
     _ADAPTER = str(BASE / args.adapter)
     _CONSTRAINED = bool(args.constrained)
+    _EVIDENCE_BUDGET = int(args.evidence_budget)
     JUDGE_TRACE.clear()
 
     silver = load_silver_labels(SILVER)
