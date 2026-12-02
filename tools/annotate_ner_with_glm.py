@@ -130,13 +130,18 @@ def collect_texts(scene: str, n: int) -> list[dict]:
                     qa_path.read_text(encoding="utf-8").splitlines()
                     if line.strip()]
             out = []
-            for i, r in enumerate(recs[:n]):
-                convs = r.get("conversations", [])
-                for c in convs:
-                    if c.get("from") == "user":
-                        out.append({"id": "kg_{}".format(i),
-                                    "text": str(c.get("value", ""))})
-                        break
+            seen = set()
+            for i, r in enumerate(recs):
+                # 双侧文本都采: user问题+gpt答案(画面描述句是优质NER语料)
+                for c in r.get("conversations", []):
+                    text = str(c.get("value", "")).strip()
+                    if text and len(text) >= 10 and text not in seen:
+                        seen.add(text)
+                        out.append({"id": "kg_{}_{}".format(
+                            i, str(c.get("from", "?"))[:2]),
+                            "text": text})
+                        if len(out) >= n:
+                            return out
             return out
 
     # engine_maint: em_meta.json
@@ -164,7 +169,7 @@ def collect_texts(scene: str, n: int) -> list[dict]:
             return [{"id": "rd_{}".format(i), "text": r[0][:500]}
                     for i, r in enumerate(rows_rd)]
 
-    # quality_defect: via API (documents endpoint has text metadata)
+    # quality_defect: via API (title+category语义拼接, 优于纯路径元数据)
     if scene == "quality_defect":
         try:
             import urllib.request as _ur
@@ -174,11 +179,12 @@ def collect_texts(scene: str, n: int) -> list[dict]:
             j = json.loads(r.read())
             docs = j.get("data", j).get("items", [])
             return [{"id": "qd_{}".format(d.get("source_id", i)),
-                     "text": "{} {} {}".format(
-                         d.get("product_name", ""),
-                         d.get("category", ""),
-                         d.get("source_path", ""))}
-                    for i, d in enumerate(docs[:n])]
+                      "text": "{} {} {}".format(
+                          d.get("title", ""),
+                          d.get("category", ""),
+                          d.get("product_name", ""))}
+                    for i, d in enumerate(docs[:n])
+                    if str(d.get("title", "")).strip()]
         except Exception:
             pass
 
