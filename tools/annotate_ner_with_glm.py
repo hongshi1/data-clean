@@ -31,12 +31,13 @@ SCENE_ENTITY_TYPES: dict[str, list[str]] = {
         "标准(规范标准名,如'GJB 438C')",
     ],
     "rd_plan": [
-        "工序(加工/检验步骤名)",
-        "工艺(工艺方法,如'冲压')",
-        "材料(原材料/辅助材料名)",
-        "设备(生产设备名)",
-        "方案(设计方案名)",
-        "参数(工艺参数,如'总压力')",
+        "状态(系统状态,如'自检'/'正常成像')",
+        "接口(系统接口,如'电源与报警接口')",
+        "需求域(需求分类,如'功能要求'/'接口要求')",
+        "视图(建模视图,如'状态机图'/'顺序图'/'活动图'/'需求图')",
+        "条目(需求条目标识,如'STA-010-01-A'/'REQ-013')",
+        "系统(系统名称,如'CMS')",
+        "参数(技术参数)",
     ],
     "quality_defect": [
         "缺陷(质量缺陷类型,如'密度超差')",
@@ -144,30 +145,64 @@ def collect_texts(scene: str, n: int) -> list[dict]:
                             return out
             return out
 
-    # engine_maint: em_meta.json
+    # engine_maint: em_meta.json + 8301 mock QA(answer文本) — M165扩容
     if scene == "engine_maint":
         em_path = (BASE / "deploy/nkuDataProject/frontend/js/consist"
                    "/em_meta.json")
+        out = []
+        seen = set()
         if em_path.exists():
             meta = json.loads(em_path.read_text(encoding="utf-8"))
             ds = meta.get("datasets", [])
-            return [{"id": "em_{}".format(d.get("num", i)),
-                     "text": "{} {}".format(d.get("name", ""),
-                                             d.get("question", ""))}
-                    for i, d in enumerate(ds[:n])]
+            for i, d in enumerate(ds[:n]):
+                text = "{} {}".format(d.get("name", ""),
+                                      d.get("question", ""))
+                if text not in seen:
+                    seen.add(text)
+                    out.append({"id": "em_{}".format(d.get("num", i)),
+                                "text": text})
+        # 8301 mock的qa-pairs双侧(设备/条件类文本)
+        try:
+            import urllib.request as _ur
+            for sc in ("engine_maint_zd", "engine_maint_bz"):
+                r = _ur.urlopen(
+                    "http://127.0.0.1:8301/api/qa-pairs?scene=" + sc,
+                    timeout=10)
+                j = json.loads(r.read())
+                for it in j.get("data", {}).get("items", []):
+                    for side in ("question", "answer"):
+                        t = str(it.get(side, "")).strip()
+                        if t and len(t) >= 10 and t not in seen:
+                            seen.add(t)
+                            out.append({"id": "em8301_{}_{}".format(
+                                it.get("sample_id", len(out)), side[:1]),
+                                "text": t})
+                    if len(out) >= n:
+                        return out
+        except Exception:
+            pass
+        return out
 
-    # rd_plan: separate sqlite
+    # rd_plan: separate sqlite — question+answer双侧采(答案含建模输出文本,
+    # 状态机图/顺序图的结构化描述是优质NER语料)
     if scene == "rd_plan":
         rd_path = (BASE / "deploy/nkuDataProject/backend/rd_plan.sqlite")
         if rd_path.exists():
             con_rd = sqlite3.connect(str(rd_path))
             rows_rd = con_rd.execute(
-                "SELECT question FROM qa_pairs "
-                "WHERE LENGTH(question) > 15 LIMIT ?",
-                (n,)).fetchall()
+                "SELECT question, answer FROM qa_pairs "
+                "WHERE LENGTH(question) > 15").fetchall()
             con_rd.close()
-            return [{"id": "rd_{}".format(i), "text": r[0][:500]}
-                    for i, r in enumerate(rows_rd)]
+            out = []
+            seen = set()
+            for i, (q, a) in enumerate(rows_rd):
+                for side, text in (("q", q), ("a", a)):
+                    t = str(text or "").strip()[:500]
+                    if t and len(t) >= 10 and t not in seen:
+                        seen.add(t)
+                        out.append({"id": "rd_{}_{}".format(i, side),
+                                    "text": t})
+            return out
 
     # quality_defect: via API (title+category语义拼接, 优于纯路径元数据)
     if scene == "quality_defect":
