@@ -67,7 +67,8 @@ SCENE_ENTITY_TYPES: dict[str, list[str]] = {
 #: 每场景采样数
 SAMPLES_PER_SCENE = 30
 
-#: GLM标注prompt模板(简化: 只标注文本+类型, 位置本地计算)
+#: GLM标注prompt模板(简化: 只标注文本+类型, 位置本地计算;
+#: M165: 增加实体边界规范——修复v2整段识别不精准的标注质量问题)
 _PROMPT_TEMPLATE = """从以下文本中标注所有实体。
 
 文本: {text}
@@ -75,8 +76,20 @@ _PROMPT_TEMPLATE = """从以下文本中标注所有实体。
 实体类型:
 {entity_types}
 
+【实体边界规范——严格遵守】
+实体必须是最小独立语义单元, 不含谓语/否定/修饰连接成分:
+1. 动词性成分(如'未佩戴''正在检测')不并入名词实体:
+   "人员未佩戴安全帽" → 实体是"人员"(人员)和"安全帽"(PPE),
+   "未佩戴"单独作为行为/状态实体(如类型表有此类)
+2. 连接词("的/与/和/及/或")两侧是不同实体, 各自单独标注:
+   "传输控制模块与数据收发模块" → "传输控制模块"+"数据收发模块"
+3. 修饰语不并入: "国产操作系统" → "操作系统"
+4. 复合参数/功能/接口名保留完整专业名称(这类实体本身是复合词):
+   "数据库关闭接口"(接口)✓ "响应时间"(参数)✓
+5. 人名/角色尽量短: "右侧操作人员" → "操作人员"
+
 返回JSON数组(标注所有出现的实体,不要遗漏):
-[{{"text": "实体原文", "type": "类型名"}}]
+ [{{"text": "实体原文", "type": "类型名"}}]
 
 注意: 只标注文本中实际出现的实体; 类型名不带括号说明; 没有实体返回[]"""
 
@@ -183,7 +196,10 @@ def collect_texts(scene: str, n: int) -> list[dict]:
 
 
 def glm_annotate(text: str, scene: str) -> list[dict]:
-    """GLM-5.3标注文本中的实体(直接API调用, 避开contract截断)."""
+    """GLM-5.3标注文本中的实体(直接API调用, 避开contract截断).
+
+    使用_PROMPT_TEMPLATE(含M165实体边界规范——修复v2整段识别).
+    """
     import sys as _sys
     import urllib.request as _ur
     _sys.path.insert(0, str(BASE / "tools"))
@@ -196,9 +212,7 @@ def glm_annotate(text: str, scene: str) -> list[dict]:
         "messages": [
             {"role": "system", "content": "返回JSON数组"},
             {"role": "user", "content":
-             f"从以下文本中标注所有实体:\n{text}\n\n"
-             f"类型:\n{entity_types}\n"
-             f"返回: [{{\"text\":\"实体原文\",\"type\":\"类型名\"}}]"}
+             _PROMPT_TEMPLATE.format(text=text, entity_types=entity_types)}
         ],
         "temperature": 0.1,
         "max_tokens": 2000,
