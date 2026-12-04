@@ -88,7 +88,6 @@ def evaluate(model, loader, device, tax):
     f1s = []
     for k in range(len(RELATIONS)):
         tp = rel_correct[k]
-        fp = rel_c[k] - tp  # 近似(混淆矩阵的粗算)
         prec = tp / max(rel_c[k], 1)
         # 简化: 用accuracy-per-class作recall
         rec = tp / max(rel_c[k], 1)
@@ -125,8 +124,8 @@ def main() -> None:
     tax = Taxonomy.load()
     tokenizer = AutoTokenizer.from_pretrained(
         "models/nli/chinese-roberta-wwm-ext")
-    rows = [json.loads(l) for l in
-            DATA.read_text(encoding="utf-8").splitlines() if l.strip()]
+    rows = [json.loads(ln) for ln in
+            DATA.read_text(encoding="utf-8").splitlines() if ln.strip()]
     rng = random.Random(SEED)
     rng.shuffle(rows)
     # 按文档分组防泄漏(方案§6): qa_id前缀分组, dev取10%

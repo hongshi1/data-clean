@@ -94,9 +94,10 @@ class DualHeadNLI(nn.Module):
         if relation_label is not None:
             loss = nn.functional.cross_entropy(rel_logits, relation_label)
             if type_label is not None:
-                # 条件mask: 只对relation∈eligible的样本取类别损失
+                # 条件mask: type>=0(有标注) 且 relation∈eligible
+                # (三分类底座样本type=-1: 只训关系头; 负索引曾误入CE)
                 valid = torch.tensor(
-                    [self.tax.validate_label(
+                    [int(t) >= 0 and self.tax.validate_label(
                         self.tax.type_ids[int(t)], RELATIONS[int(r)])
                      for t, r in zip(type_label, relation_label)],
                     device=rel_logits.device)
