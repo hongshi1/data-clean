@@ -16,20 +16,30 @@ _RERANKER = None
 
 
 def _load():
+    """Qwen3-Reranker正确加载: causal LM式yes/no打分.
+
+    本地checkpoint的cls score层缺失(随机初始化→排序不稳定);
+    官方语义=拼接'Query: q Document: d'→last token的yes/no
+    logits差(M170修复, lm_head存在且确定性).
+    """
     global _RERANKER
     if _RERANKER is not None:
         return _RERANKER
     import torch
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer
     d = Path("models/reranker/qwen3-reranker-0.6b")
     tok = AutoTokenizer.from_pretrained(str(d))
-    model = AutoModelForSequenceClassification.from_pretrained(
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(
         str(d), torch_dtype=torch.float16 if torch.cuda.is_available()
         else torch.float32)
     model.eval()
     if torch.cuda.is_available():
         model.to("cuda")
-    _RERANKER = (tok, model)
+    yes_ids = tok.encode("yes", add_special_tokens=False)
+    no_ids = tok.encode("no", add_special_tokens=False)
+    _RERANKER = (tok, model, yes_ids[-1], no_ids[-1])
     return _RERANKER
 
 
@@ -37,27 +47,25 @@ def rerank_evidence(claim: str, evidences: list[str],
                     k: int = 3) -> list[tuple[float, str]]:
     """claim×证据块打分 → Top-K [(score, evidence)].
 
-    分数为相关性(方案§4.2候选重排; 高分=同对象同属性, 反驳证据
-    同样高分——匹配≠支持).
+    分数=yes-no logits差(相关为正; 反驳证据同样高分——
+    匹配≠支持, 方案§4.3).
     """
     import torch
-    tok, model = _load()
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    if getattr(model.config, "pad_token_id", None) is None:
-        model.config.pad_token_id = tok.pad_token_id
-    pairs = [[str(claim)[:200], str(ev)[:600]] for ev in evidences]
+    tok, model, yes_id, no_id = _load()
+    pairs = [f"Query: {str(claim)[:200]} Document: {str(ev)[:600]}"
+             for ev in evidences]
     if not pairs:
         return []
+    enc = tok(pairs, padding=True, truncation=True, max_length=384,
+              return_tensors="pt")
+    enc = {k2: v.to(model.device) for k2, v in enc.items()}
     with torch.no_grad():
-        inputs = tok(pairs, padding=True, truncation=True,
-                     max_length=384, return_tensors="pt")
-        if torch.cuda.is_available():
-            inputs = {k2: v.to("cuda") for k2, v in inputs.items()}
-        logits = model(**inputs).logits
-        scores = torch.sigmoid(logits).flatten().tolist()
-        if isinstance(scores, float):
-            scores = [scores]
+        logits = model(**enc).logits
+    scores = []
+    for i in range(len(pairs)):
+        n = int(enc["attention_mask"][i].sum())
+        last = logits[i, n - 1]
+        scores.append(float(last[yes_id] - last[no_id]))
     ranked = sorted(zip(scores, evidences), key=lambda x: -x[0])
     return ranked[:k]
 
