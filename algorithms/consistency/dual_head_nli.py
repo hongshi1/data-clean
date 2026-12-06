@@ -102,8 +102,17 @@ class DualHeadNLI(nn.Module):
                      for t, r in zip(type_label, relation_label)],
                     device=rel_logits.device)
                 if valid.any():
+                    # 类别均衡权重(M168 v2诊断: TERM-03多数类偏置→
+                    # 预测塌缩; 逆频率加权, 方案§7.2'类别加权')
+                    tl_idx = type_label[valid]
+                    counts = torch.bincount(tl_idx, minlength=40).float()
+                    weights = 1.0 / (counts + 1.0).sqrt()
+                    w = weights[tl_idx]
+                    w = w / w.sum() * len(w)
                     tl = loss + LAMBDA_TYPE * nn.functional.cross_entropy(
-                        typ_logits[valid], type_label[valid])
+                        typ_logits[valid], tl_idx, weight=None,
+                        reduction="none")
+                    tl = (tl * w).mean()
                     loss = tl
         return {"loss": loss, "relation_logits": rel_logits,
                 "type_logits": typ_logits}
