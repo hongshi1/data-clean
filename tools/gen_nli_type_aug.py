@@ -111,7 +111,8 @@ def glm_gen(question, evidences, type_id, tax):
                    .get("choices", [{}])[0]
                    .get("message", {}).get("content", "")).strip()
         if content.startswith("```"):
-            content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+            content = re.sub(r"^```[a-zA-Z]*\s*", "", content)
+            content = re.sub(r"```\s*$", "", content).strip()
         m = re.search(r"\{.*\}", content, re.S)
         if not m:
             return None

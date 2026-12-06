@@ -1,6 +1,6 @@
 """D3/D4: 双头NLI训练 (方案§7: AdamW/小lr/3-5epochs/类别加权).
 
-数据: nli_dualhead_train.jsonl(D2构造, 1917行)
+数据: nli_dualhead_train_v2.jsonl(D2构造, 1917行)
 模型: DualHeadNLI(chinese-roberta-wwm-ext共享编码器)
 评测: 验证集关系macro-F1 + 40类macro-F1(refute条件)联合选模
 """
@@ -21,8 +21,8 @@ from algorithms.consistency.dual_head_nli import (  # noqa: E402
     RELATIONS, DualHeadNLI, Taxonomy)
 
 BASE = Path(".")
-DATA = BASE / "data/gjb_438c/distillation/nli_dualhead_train.jsonl"
-OUT_DIR = BASE / "models/nli/dual_head_v1"
+DATA = BASE / "data/gjb_438c/distillation/nli_dualhead_train_v2.jsonl"
+OUT_DIR = BASE / "models/nli/dual_head_v2"
 SEED = 42
 
 
