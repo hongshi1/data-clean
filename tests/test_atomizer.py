@@ -183,3 +183,121 @@ def test_operator_raw_slot_used():
     assert a.value == 3.0 and a.operator == "≥" and a.unit == "秒"
     # 单元格行(仅1个实质单元格)无行头标签 → 走局部窗口
     assert a.scope_hint == "用户"
+
+
+def _atom(text, value, unit="秒", op_raw="不小于"):
+    shown = int(value) if float(value).is_integer() else value
+    return atomize_claim(
+        _claim(text, [{"value": value, "raw": f"{op_raw}{shown}{unit}",
+                       "unit_raw": unit, "operator_raw": op_raw}]),
+        SURFACE)[0]
+
+
+def test_relation_value_diff_compatible():
+    """同作用域≥3秒 vs ≥5秒: 值不同但可同时满足 → value_diff_compatible."""
+    a = _atom("用户响应时间不小于3秒。", 3)
+    b = _atom("用户响应时间不小于5秒。", 5)
+    pair = compare_atoms(a, b)
+    assert pair.decision == "conflict_same_scope"
+    assert pair.relation == "value_diff_compatible"
+
+
+def test_relation_contradictory():
+    """同作用域≥3秒 vs ≤2秒: 约束互斥 → contradictory(逻辑矛盾)."""
+    a = _atom("用户响应时间不小于3秒。", 3, op_raw="不小于")
+    b = _atom("用户响应时间不大于2秒。", 2, op_raw="不大于")
+    pair = compare_atoms(a, b)
+    assert pair.decision == "conflict_same_scope"
+    assert pair.relation == "contradictory"
+
+
+def test_relation_strict_boundary_contradiction():
+    """≥3秒 vs <3秒: 严格边界互斥 → contradictory."""
+    a = _atom("用户响应时间不小于3秒。", 3, op_raw="不小于")
+    b = _atom("用户响应时间小于3秒。", 3, op_raw="小于")
+    pair = compare_atoms(a, b)
+    assert pair.relation == "contradictory"
+
+
+def test_binding_status_source():
+    """绑定来源可追溯: 表格行头/近邻修饰/无修饰."""
+    row = atomize_claim(
+        _claim("| 轻量化服务器 | CPU主频：不低于1.5GHz |",
+               [{"value": 1.5, "raw": "1.5", "unit_raw": "GHz"}]),
+        {"主频": "clock_frequency"})[0]
+    lex = _atom("用户响应时间不小于3秒。", 3)
+    bare = _atom("响应时间不小于3秒。", 3)
+    assert row.binding_status == "table_row"
+    assert lex.binding_status == "lexical"
+    assert bare.binding_status == "unbound"
+
+
+def test_scope_marker_and_generic_filtered():
+    """序号(②)与泛化词(支持)不能作为作用域, 降为未绑定."""
+    marker = _atom("②响应时间不小于3秒。", 3)
+    generic = _atom("支持响应时间不小于3秒。", 3)
+    assert marker.scope_hint == "" and marker.binding_status == "unbound"
+    assert generic.scope_hint == "" and generic.binding_status == "unbound"
+
+
+# ------------------------------------------------------------- table channel --
+from algorithms.context_linking.atomizer import (  # noqa: E402
+    atomize_cell, atomize_tables,
+)
+
+SURFACE_HW = {"主频": "clock_frequency", "内存": "memory_size",
+              "存储": "storage_size"}
+
+
+def _cell(text, scope="轻量化服务器"):
+    return atomize_cell(text, SURFACE_HW, scope=scope, doc_id="02",
+                        section="1.16.1", claim_id="T-02-0078-r001")
+
+
+def test_atomize_cell_label_value_segment():
+    """通道2: "CPU主频：不低于1.5GHz" → clock_frequency ≥1.5GHz."""
+    atoms = _cell("CPU主频：不低于1.5GHz")
+    assert len(atoms) == 1
+    a = atoms[0]
+    assert a.param == "clock_frequency"
+    assert a.operator == "≥" and a.value == 1.5 and a.unit == "ghz"
+    assert a.binding_status == "table_row" and a.scope_hint == "轻量化服务器"
+
+
+def test_atomize_cell_multiple_params():
+    """一个单元格内多个参数段: 内存与存储分别成原子."""
+    atoms = _cell("内存：不小于16GB 存储：不小于512GB")
+    assert {a.param for a in atoms} == {"memory_size", "storage_size"}
+    units = {a.param: a.unit for a in atoms}
+    assert units == {"memory_size": "gb", "storage_size": "gb"}
+
+
+def test_atomize_cell_no_number_skipped():
+    """无数值的单元格不产原子."""
+    assert _cell("支持热插拔") == []
+
+
+def test_atomize_tables_row_scope():
+    """作用域按行头结构化绑定(设备名), 不同行=不同作用域."""
+    table = {
+        "doc_id": "02", "section": "1.16.1", "table_id": "T-02-0078",
+        "header_row_count": 1,
+        "rows": [["序号", "设备名称", "硬件要求"],
+                 ["", "轻量化服务器", "CPU主频：不低于1.5GHz"],
+                 ["", "便携式计算机", "CPU主频：不低于2.5GHz"]],
+    }
+    atoms = atomize_tables([table], {"主频": "clock_frequency"})
+    assert [a.scope_hint for a in atoms] == ["轻量化服务器", "便携式计算机"]
+    assert {a.value for a in atoms} == {1.5, 2.5}
+
+
+def test_atomize_tables_header_column_channel():
+    """通道1: 列头即参数名, 直接取该列单元格数值."""
+    table = {
+        "doc_id": "02", "section": "3.9", "table_id": "T-02-0100",
+        "header_row_count": 1,
+        "rows": [["设备", "主频"], ["甲", "2.0GHz"], ["乙", "2.5GHz"]],
+    }
+    atoms = atomize_tables([table], {"主频": "clock_frequency"})
+    assert {(a.scope_hint, a.value) for a in atoms} == {("甲", 2.0), ("乙", 2.5)}
+    assert all(a.binding_status == "table_row" for a in atoms)

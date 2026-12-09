@@ -22,7 +22,10 @@ from algorithms.context_linking.atomizer import (  # noqa: E402
 
 
 def load_surface_map(kb_path: Path) -> dict[str, str]:
-    """GJB词典→表面形式映射(canon+中文同义词; 表面形式为空跳过)."""
+    """GJB词典→表面形式映射(canon+中文同义词; 表面形式为空跳过).
+
+    同时合并同目录下的 param_surface_ext_v1.json 扩展词表(硬件/质量属性参数).
+    """
     kb = json.loads(kb_path.read_text(encoding="utf-8"))
     surface: dict[str, str] = {}
     for pname, info in kb.get("param_dictionary", {}).items():
@@ -33,6 +36,17 @@ def load_surface_map(kb_path: Path) -> dict[str, str]:
             syn = str(syn).strip()
             if syn:
                 surface[syn] = pname
+    ext_path = kb_path.parent / "param_surface_ext_v1.json"
+    if ext_path.exists():
+        ext = json.loads(ext_path.read_text(encoding="utf-8"))
+        for pname, info in ext.get("param_dictionary", {}).items():
+            canon = str(info.get("canonical_cn", "")).strip()
+            if canon:
+                surface[canon] = pname
+            for syn in info.get("synonyms_cn", []):
+                syn = str(syn).strip()
+                if syn:
+                    surface[syn] = pname
     return surface
 
 
@@ -64,7 +78,7 @@ def atom_to_row(a: Atom) -> dict:
 def pair_to_row(p: AtomPair) -> dict:
     return {
         "doc_id": p.left.doc_id, "param": p.left.param,
-        "decision": p.decision, "gap": p.gap,
+        "decision": p.decision, "relation": p.relation, "gap": p.gap,
         "same_section": p.same_section,
         "left": atom_to_row(p.left), "right": atom_to_row(p.right),
     }
@@ -97,6 +111,7 @@ def main() -> int:
     groups = block_by_param(atoms)
     pairs = pair_groups(groups)
     by_decision = Counter(p.decision for p in pairs)
+    by_relation = Counter(p.relation for p in pairs)
     hygiene = Counter(a.quantity_hygiene for a in atoms)
     per_doc_conflict = Counter(
         p.left.doc_id for p in pairs if p.decision.startswith("conflict"))
@@ -113,6 +128,7 @@ def main() -> int:
         "n_groups": len(groups),
         "n_pairs": len(pairs),
         "pairs_by_decision": dict(by_decision),
+        "pairs_by_relation": dict(by_relation),
         "atom_hygiene": dict(hygiene),
         "conflicts_per_doc": dict(sorted(per_doc_conflict.items())),
         "reduction_ratio": round(1 - len(atoms) / max(n_claims, 1), 4),
@@ -123,6 +139,7 @@ def main() -> int:
 
     print(f"groups: {len(groups)} | pairs: {len(pairs)}")
     print("决策分布:", dict(by_decision))
+    print("关系分布:", dict(by_relation))
     print("原子卫生:", dict(hygiene))
     print(f"冲突候选已写入: {out_dir / 'candidates.jsonl'}")
 

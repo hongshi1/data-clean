@@ -40,6 +40,24 @@ UNIT_FAMILIES: dict[str, dict[str, float]] = {
 # 作用域线索的截断字符(标点/连接词/介词)
 _SCOPE_STOP = set("，。；、：:|（）()\n\r 　\t的和与及为对在按其该")
 
+# 非作用域的"线索": 编号符号/序号/泛化动词或修饰词(文本通道污染源)
+_SCOPE_MARKER = re.compile(
+    r"^[①-⑳0-9IVXLCDMivxlcdm一二三四五六七八九十百千 .、\-—]+$")
+_SCOPE_GENERIC = {
+    "支持", "显示", "具有", "采用", "提供", "配置", "可选", "建议",
+    "并且", "同时", "以及", "其中", "每个", "所有", "系统", "进行",
+    "要求", "一般", "如下", "以下", "各项", "相应",
+}
+
+
+def _meaningful_scope(hint: str) -> bool:
+    """作用域线索是否可作为"同一事物"的判据."""
+    if not hint:
+        return False
+    if _SCOPE_MARKER.match(hint):
+        return False
+    return hint not in _SCOPE_GENERIC
+
 # 数值与参数表面形式的最大距离(字符): 超过视为无关数值
 _PROXIMITY_WINDOW = 40
 # 无操作符时, 参数与数值之间以表/图/见结尾=引用编号而非取值
@@ -100,9 +118,10 @@ def find_param_occurrences(
 _TABLE_ROW_HEAD = re.compile(r"^\s*(\d+\s*)?\|")
 
 
-def _scope_hint(text: str, pos: int, max_len: int = 4) -> str:
-    """作用域线索: 参数表面形式之前的近邻修饰词.
+def _scope_binding(text: str, pos: int, max_len: int = 4) -> tuple[str, str]:
+    """作用域绑定: 返回(线索, 绑定来源).
 
+    来源: table_row(行首单元格)/lexical(近邻修饰词)/unbound(无线索).
     65号实证修正: 表格行claim(管道符开头, 可带行号)的真正作用域是
     行首设备/条目单元格(如"轻量化服务器"), 局部窗口只能抓到参数复合词
     (如"CPU主频")导致配置档位表假阳性 — 故表格行走行首单元格.
@@ -113,13 +132,16 @@ def _scope_hint(text: str, pos: int, max_len: int = 4) -> str:
         # 仅当行内有≥2个实质单元格时, 首格才是行头标签(设备/条目名);
         # 单元格行(|  | 支持首屏...=续行/转写)无行头, 走局部窗口.
         if len(cells) >= 2:
-            return cells[0][:12]
+            return cells[0][:12], "table_row"
     chars: list[str] = []
     i = pos - 1
     while i >= 0 and len(chars) < max_len and text[i] not in _SCOPE_STOP:
         chars.append(text[i])
         i -= 1
-    return "".join(reversed(chars))
+    hint = "".join(reversed(chars))
+    if not _meaningful_scope(hint):
+        return "", "unbound"
+    return hint, "lexical"
 
 
 def _normalize_operator(op_raw: str) -> str:
@@ -216,11 +238,12 @@ def atomize_claim(claim: Mapping, surface_map: Mapping[str, str],
             op = _normalize_operator(best[3])
         if not op and _REFERENCE_TAIL.search(between.strip().replace(" ", "")):
             continue
+        hint, status = _scope_binding(text, pos)
         atoms.append(Atom(
             param=param, param_surface=surface, operator=op,
             value=best[0], unit=best[1],
-            scope_hint=_scope_hint(text, pos),
-            binding_status="unbound",
+            scope_hint=hint,
+            binding_status=status,
             claim_id=str(claim.get("claim_id", "")),
             doc_id=str(claim.get("doc_id", "")),
             section=str(claim.get("section", "")),
@@ -253,7 +276,16 @@ def _base_value(atom: Atom) -> tuple[str | None, float | None]:
 
 @dataclass(frozen=True)
 class AtomPair:
-    """一对同参原子 + 比较向量γ的决策(66号3.2节三支规则的确定性部分)."""
+    """一对同参原子 + 比较向量γ的决策(66号3.2节三支规则的确定性部分).
+
+    relation 对同作用域的值差异进一步分级:
+      same_value              值相同
+      value_diff_compatible   值不同但约束可同时满足(如≥3s vs ≥5s, 需统一口径)
+      contradictory           值不同且约束互斥(如≥3s vs ≤2s, 逻辑矛盾)
+      value_diff_unclassified 操作符缺失, 无法判定
+      scope_diff / scope_unknown / unit_mismatch
+    decision 保留旧三支语义供评分器使用; relation 为更细的判定依据.
+    """
 
     left: Atom
     right: Atom
@@ -261,6 +293,70 @@ class AtomPair:
                        # conflict_scope_unknown/unit_mismatch
     gap: float | None  # 族基单位差(不可比时None)
     same_section: bool
+    relation: str = ""
+
+
+_INF = float("inf")
+
+
+def _bounds(operator: str, value: float) -> tuple[float, bool, float, bool] | None:
+    """约束→(下界, 下界严格?, 上界, 上界严格?); 未知操作符返回None."""
+    if operator == "≥":
+        return value, False, _INF, False
+    if operator == ">":
+        return value, True, _INF, False
+    if operator == "≤":
+        return -_INF, False, value, False
+    if operator == "<":
+        return -_INF, False, value, True
+    if operator == "=":
+        return value, False, value, False
+    return None
+
+
+def _feasible(left_op: str, left_v: float,
+              right_op: str, right_v: float) -> bool | None:
+    """两条数值约束是否可同时满足; 操作符缺失返回None(未判定)."""
+    b1 = _bounds(left_op, left_v)
+    b2 = _bounds(right_op, right_v)
+    if b1 is None or b2 is None:
+        return None
+    if b1[0] > b2[0]:
+        lo, lo_strict = b1[0], b1[1]
+    elif b2[0] > b1[0]:
+        lo, lo_strict = b2[0], b2[1]
+    else:
+        lo, lo_strict = b1[0], b1[1] or b2[1]
+    if b1[2] < b2[2]:
+        hi, hi_strict = b1[2], b1[3]
+    elif b2[2] < b1[2]:
+        hi, hi_strict = b2[2], b2[3]
+    else:
+        hi, hi_strict = b1[2], b1[3] or b2[3]
+    if lo < hi:
+        return True
+    if lo > hi:
+        return False
+    return not (lo_strict or hi_strict)
+
+
+def _relation(left: Atom, right: Atom, gap: float | None,
+              comparable: bool, lv: float | None, rv: float | None) -> str:
+    if not comparable:
+        return "unit_mismatch"
+    if left.scope_hint and left.scope_hint == right.scope_hint:
+        feasible = _feasible(left.operator, lv if lv is not None else left.value,
+                             right.operator, rv if rv is not None else right.value)
+        if gap == 0.0:
+            if feasible is False:
+                return "contradictory"
+            return "same_value"
+        if feasible is None:
+            return "value_diff_unclassified"
+        return "value_diff_compatible" if feasible else "contradictory"
+    if left.scope_hint and right.scope_hint:
+        return "scope_diff"
+    return "scope_unknown"
 
 
 def compare_atoms(left: Atom, right: Atom) -> AtomPair:
@@ -269,9 +365,11 @@ def compare_atoms(left: Atom, right: Atom) -> AtomPair:
     fam_r, vr = _base_value(right)
     if fam_l is not None and fam_l == fam_r and vl is not None and vr is not None:
         comparable, gap = True, abs(vl - vr)
+        lv, rv = vl, vr
     else:
-        comparable, gap = left.unit == right.unit, (
-            abs(left.value - right.value) if left.unit == right.unit else None)
+        comparable = left.unit == right.unit
+        gap = abs(left.value - right.value) if comparable else None
+        lv = rv = None
     if not comparable:
         decision = "unit_mismatch"
     elif gap == 0.0:
@@ -283,7 +381,8 @@ def compare_atoms(left: Atom, right: Atom) -> AtomPair:
     else:
         decision = "conflict_scope_unknown"
     return AtomPair(left=left, right=right, decision=decision, gap=gap,
-                    same_section=left.section == right.section)
+                    same_section=left.section == right.section,
+                    relation=_relation(left, right, gap, comparable, lv, rv))
 
 
 def pair_groups(groups: Mapping[tuple[str, str], Sequence[Atom]]) -> list[AtomPair]:
@@ -295,3 +394,129 @@ def pair_groups(groups: Mapping[tuple[str, str], Sequence[Atom]]) -> list[AtomPa
             for j in range(i + 1, len(atoms)):
                 pairs.append(compare_atoms(atoms[i], atoms[j]))
     return pairs
+
+
+# ---------------------------------------------------------------- tables ----
+#: 单元格切段: 分号/句号/逗号/空白
+_TABLE_SEG_SPLIT = re.compile(r"[；;。，,\n\r\t]+|\s+")
+#: 单元格数值: 可带操作符前缀, 后接单位
+_CELL_NUMBER = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z%℃]+)?")
+
+
+def _latest_surface(text: str, surface_map: Mapping[str, str]
+                    ) -> tuple[str, str, int] | None:
+    """段内最靠后的参数表面命中(参数名通常紧邻取值)."""
+    best: tuple[str, str, int] | None = None
+    for surface, param in surface_map.items():
+        if not surface:
+            continue
+        pos = text.rfind(surface)
+        if pos < 0:
+            continue
+        if best is None or pos > best[2] or (pos == best[2]
+                                             and len(surface) > len(best[1])):
+            best = (param, surface, pos)
+    return best
+
+
+def atomize_cell(cell: str, surface_map: Mapping[str, str], *,
+                 scope: str, doc_id: str, section: str, claim_id: str,
+                 context: str = "", context_limit: int = 160) -> list[Atom]:
+    """单单元格→原子(通道2: 格内"标签：值"段, 如 CPU主频：不低于1.5GHz)."""
+    atoms: list[Atom] = []
+    for seg in _TABLE_SEG_SPLIT.split(str(cell)):
+        seg = seg.strip()
+        if not seg:
+            continue
+        hit = _latest_surface(seg, surface_map)
+        if hit is None:
+            continue
+        param, surface, pos = hit
+        tail = seg[pos + len(surface):]
+        m = _CELL_NUMBER.search(tail)
+        if m is None:
+            continue
+        op = _normalize_operator(tail[:m.start()])
+        atoms.append(Atom(
+            param=param, param_surface=surface, operator=op,
+            value=float(m.group(1)), unit=(m.group(2) or "").lower(),
+            scope_hint=scope, binding_status="table_row",
+            claim_id=claim_id, doc_id=doc_id, section=section,
+            context=(context or str(cell))[:context_limit],
+        ))
+    return _dedupe_atoms(atoms)
+
+
+def _dedupe_atoms(atoms: Iterable[Atom]) -> list[Atom]:
+    by_param: dict[str, Atom] = {}
+    for a in atoms:
+        keep = by_param.get(a.param)
+        if keep is None or _atom_quality(a) > _atom_quality(keep):
+            by_param[a.param] = a
+    return [by_param[p] for p in sorted(by_param)]
+
+
+def _header_param_columns(header: Sequence[str],
+                          surface_map: Mapping[str, str]) -> list[tuple[int, str, str]]:
+    out: list[tuple[int, str, str]] = []
+    for j, cell in enumerate(header):
+        hit = _latest_surface(str(cell), surface_map)
+        if hit is not None:
+            out.append((j, hit[0], hit[1]))
+    return out
+
+
+def atomize_tables(tables: Iterable[Mapping], surface_map: Mapping[str, str],
+                   context_limit: int = 160) -> list[Atom]:
+    """表格→原子(双通道).
+
+    通道1 表头列: 列头即参数名时, 直接取该列单元格数值.
+    通道2 格内段: "CPU主频：不低于1.5GHz"式标签-值段.
+    作用域: 行头单元格(设备/条目名), 结构化绑定.
+    """
+    atoms: list[Atom] = []
+    for table in tables:
+        rows = list(table.get("rows") or [])
+        if not rows:
+            continue
+        doc_id = str(table.get("doc_id", ""))
+        section = str(table.get("section", ""))
+        table_id = str(table.get("table_id", ""))
+        header_rows = max(1, int(table.get("header_row_count") or 1))
+        header = rows[0] if rows else []
+        header_cols = _header_param_columns(header, surface_map)
+        for ri, row in enumerate(rows[header_rows:], start=header_rows):
+            if not row:
+                continue
+            scope = ""
+            for cell in row:
+                text = str(cell).strip()
+                if text and not text.isdigit():
+                    scope = text[:12]
+                    break
+            context = "；".join(str(c) for c in row)
+            claim_id = f"{table_id}-r{ri:03d}"
+            row_atoms: list[Atom] = []
+            for cell in row:
+                row_atoms.extend(atomize_cell(
+                    str(cell), surface_map, scope=scope, doc_id=doc_id,
+                    section=section, claim_id=claim_id, context=context,
+                    context_limit=context_limit))
+            # 通道1: 表头列
+            for j, param, surface in header_cols:
+                if j >= len(row):
+                    continue
+                cell = str(row[j]).strip()
+                m = _CELL_NUMBER.search(cell)
+                if m is None:
+                    continue
+                row_atoms.append(Atom(
+                    param=param, param_surface=surface,
+                    operator=_normalize_operator(cell[:m.start()]),
+                    value=float(m.group(1)), unit=(m.group(2) or "").lower(),
+                    scope_hint=scope, binding_status="table_row",
+                    claim_id=claim_id, doc_id=doc_id, section=section,
+                    context=context[:context_limit],
+                ))
+            atoms.extend(_dedupe_atoms(row_atoms))
+    return atoms

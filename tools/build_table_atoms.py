@@ -26,7 +26,8 @@ def atom_to_row(a: Atom) -> dict:
     return {
         "param": a.param, "param_surface": a.param_surface,
         "operator": a.operator, "value": a.value, "unit": a.unit,
-        "scope_hint": a.scope_hint, "claim_id": a.claim_id,
+        "scope_hint": a.scope_hint, "binding_status": a.binding_status,
+        "claim_id": a.claim_id,
         "doc_id": a.doc_id, "section": a.section, "context": a.context,
     }
 
@@ -42,8 +43,10 @@ def main() -> int:
     groups = block_by_param(atoms)
     pairs = pair_groups(groups)
     by_decision = Counter(p.decision for p in pairs)
+    by_relation = Counter(p.relation for p in pairs)
     print(f"groups: {len(groups)} | pairs: {len(pairs)}")
     print("决策分布:", dict(by_decision))
+    print("关系分布:", dict(by_relation))
 
     out_dir = BASE / "data/gjb_438c/atom_candidates_v1"
     with (out_dir / "table_atoms.jsonl").open("w", encoding="utf-8") as f:
@@ -53,7 +56,7 @@ def main() -> int:
     def pair_to_row(p) -> dict:
         return {
             "doc_id": p.left.doc_id, "param": p.left.param,
-            "decision": p.decision, "gap": p.gap,
+            "decision": p.decision, "relation": p.relation, "gap": p.gap,
             "same_section": p.same_section,
             "left": atom_to_row(p.left), "right": atom_to_row(p.right),
         }
@@ -97,6 +100,7 @@ def main() -> int:
         "n_tables": len(tables), "n_atoms": len(atoms),
         "n_groups": len(groups), "n_pairs": len(pairs),
         "pairs_by_decision": dict(by_decision),
+        "pairs_by_relation": dict(by_relation),
         "n_conflict": len(conflict),
         "claims_keys": len(claims_keys), "table_keys": len(table_keys),
         "overlap": len(overlap), "table_only": len(new_only),
